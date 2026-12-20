@@ -67,7 +67,7 @@ jobs:
         run: bash scripts/check_pack_contents.sh
 
       - name: Upload coverage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always() && matrix.node-version == '22.x'
         with:
           name: coverage

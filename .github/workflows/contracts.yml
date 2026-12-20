@@ -90,7 +90,7 @@ jobs:
 
       # ── Upload WASM artifact ───────────────────────────────────────────────
       - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stellarflow-escrow-wasm
           path: contracts/escrow/target/wasm32v1-none/release/stellarflow_escrow.wasm
