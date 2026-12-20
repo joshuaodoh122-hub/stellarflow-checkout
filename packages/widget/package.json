@@ -40,7 +40,7 @@
   "devDependencies": {
     "esbuild": "^0.20.0",
     "@babel/core": "^7.24.0",
-    "@babel/preset-env": "^7.24.0",
+    "@babel/preset-env": "^8.1.5",
     "babel-jest": "^29.7.0",
     "jest": "^29.7.0",
     "jest-environment-jsdom": "^29.7.0",
