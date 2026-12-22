@@ -39,6 +39,8 @@ The server exits at startup when a required variable is missing or invalid.
 | `WEBHOOK_URL` | — | Full URL of your webhook receiver. When set alongside `WEBHOOK_SECRET`, the demo delivers `payment.confirmed`, `payment.overpaid`, `payment.underpayment`, and `payment.review_required` events over HTTP as well as logging them to the console. |
 | `WEBHOOK_SECRET` | — | HMAC-SHA256 signing secret for HTTP webhook payloads. Verify the `X-StellarFlow-Signature` header on your server. Required when `WEBHOOK_URL` is set. |
 | `RELEASE_API_KEY` | — | Bearer token required on `POST /api/escrow/:id/release` and `POST /api/escrow/:id/release/submit`. The escrow router factory (`createEscrowRouterFromEnv`) reads this directly from the environment; the demo no longer passes it explicitly. When unset in `NODE_ENV=production`, those endpoints return 503. |
+| `ESCROW_PENDING_TTL_MS` | `3600000` (1 hour) | Forwarded as `pendingTtlMs` to `createEscrowRouter`. See escrow router section. |
+| `ESCROW_MAX_PENDING_SESSIONS` | unlimited | Forwarded as `maxPendingSessions` to `createEscrowRouter`. See escrow router section. |
 
 ---
 
@@ -74,6 +76,8 @@ addition to what the demo config resolves above):
 | `ESCROW_DEFAULT_TIMEOUT_LEDGERS` | `0` | Forwarded as `defaultTimeoutLedgers` to `createEscrowRouter`. Must be an integer in [1, 6307200]. |
 | `RELEASE_API_KEY` | — | Release-endpoint bearer token. Used by `requireReleaseAuth` via the resolved key: an explicitly passed `releaseApiKey` argument takes precedence, then this variable, then unset (open in dev, 503 in production). |
 | `NODE_ENV` | — | When `production`, an unresolved release key causes a startup warning and all release/refund endpoints return 503. |
+| `ESCROW_PENDING_TTL_MS` | `3600000` (1 hour) | Maximum age of a `pending` escrow session in milliseconds. Sessions past this TTL return 410 on deposit submit. Only `pending` sessions are evicted; `deposited`, `fulfilled`, `refunded`, `mismatch`, and `failed` sessions are never evicted. |
+| `ESCROW_MAX_PENDING_SESSIONS` | unlimited | Maximum number of concurrent `pending` escrow sessions. When reached, `POST /api/escrow` returns 503. Guards against unbounded memory growth from unauthenticated callers. |
 
 ---
 

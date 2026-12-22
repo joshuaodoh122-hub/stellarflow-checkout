@@ -154,10 +154,72 @@ export interface EscrowSessionStore {
  * A restart loses every session; the on-chain escrow record itself is
  * unaffected — use SqliteEscrowSessionStore (ESCROW_SESSION_STORE=sqlite)
  * when sessions must survive restarts.
+ *
+ * Pending sessions older than `pendingTtlMs` (default 1 hour) are treated as
+ * expired: `get()` returns `undefined` for them and the periodic sweep deletes
+ * them. `deposited`, `fulfilled`, `refunded`, `mismatch`, and `failed` sessions
+ * are never evicted.
  */
 export class InMemoryEscrowSessionStore implements EscrowSessionStore {
   private readonly sessions = new Map<string, EscrowCheckoutSession>();
   private counter = 0n;
+  private readonly pendingTtlMs: number;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(pendingTtlMs = 3_600_000) {
+    this.pendingTtlMs = pendingTtlMs;
+  }
+
+  /** Returns true when the session is pending AND its createdAt is past the TTL. */
+  private isExpiredPending(session: EscrowCheckoutSession): boolean {
+    if (session.status !== 'pending') return false;
+    return Date.now() - new Date(session.createdAt).getTime() > this.pendingTtlMs;
+  }
+
+  /**
+   * Start an unref()'d periodic sweep that evicts expired pending sessions.
+   * Safe to call multiple times — only the first call starts the timer.
+   */
+  startSweep(intervalMs = 60_000): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => {
+      for (const [orderId, session] of this.sessions) {
+        if (this.isExpiredPending(session)) {
+          this.sessions.delete(orderId);
+        }
+      }
+    }, intervalMs);
+    // Do not keep the process alive just for the sweep.
+    if (typeof this.sweepTimer === 'object' && this.sweepTimer !== null && 'unref' in this.sweepTimer) {
+      (this.sweepTimer as { unref(): void }).unref();
+    }
+  }
+
+  stopSweep(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  /** Count of sessions currently in `pending` status (including expired ones not yet swept). */
+  pendingCount(): number {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.status === 'pending') count++;
+    }
+    return count;
+  }
+
+  /**
+   * Returns true if the given orderId exists in the store as an expired pending
+   * session. Used by the submit endpoint to distinguish 410 (expired) from 404
+   * (never existed).
+   */
+  checkExpiredPending(orderId: string): boolean {
+    const session = this.sessions.get(orderId);
+    return !!session && this.isExpiredPending(session);
+  }
 
   async create(
     params: Omit<
@@ -183,7 +245,14 @@ export class InMemoryEscrowSessionStore implements EscrowSessionStore {
   }
 
   async get(orderId: string): Promise<EscrowCheckoutSession | undefined> {
-    return this.sessions.get(orderId);
+    const session = this.sessions.get(orderId);
+    if (!session) return undefined;
+    // Lazy eviction: a pending session that has passed its TTL is treated as
+    // gone. The entry is kept in the map (not deleted here) so the submit
+    // endpoint can distinguish 410 (expired) from 404 (never existed).
+    // The periodic sweep timer removes the entry eventually.
+    if (this.isExpiredPending(session)) return undefined;
+    return session;
   }
 
   async update(orderId: string, updates: Partial<EscrowCheckoutSession>): Promise<void> {
@@ -212,6 +281,18 @@ export interface EscrowRouterOptions {
   defaultTimeoutLedgers?: number;
   /** Inject a custom session store (in-memory or SQLite) for testing or persistence. If omitted, a fresh in-memory store is created. */
   sessionStore?: EscrowSessionStore;
+  /**
+   * Maximum age of a `pending` session in milliseconds before it is considered
+   * expired. Sessions past this TTL return 410 on deposit submit and 404 on GET.
+   * Defaults to one hour. Set via env ESCROW_PENDING_TTL_MS.
+   * Only `pending` sessions are ever evicted.
+   */
+  pendingTtlMs?: number;
+  /**
+   * Maximum number of concurrent `pending` sessions. When reached, POST /api/escrow
+   * returns 503. Defaults to unlimited. Set via env ESCROW_MAX_PENDING_SESSIONS.
+   */
+  maxPendingSessions?: number;
   /**
    * When set, only these merchant Stellar addresses (G...) are accepted by
    * POST /api/escrow. Requests naming any other merchant are rejected with
@@ -276,7 +357,15 @@ export function createEscrowRouter(opts: EscrowRouterOptions): Router {
     : null;
 
   const networkPassphrase = NETWORK_PASSPHRASES[network];
-  const store = opts.sessionStore ?? new InMemoryEscrowSessionStore();
+  const pendingTtlMs = opts.pendingTtlMs ?? 3_600_000;
+  const maxPendingSessions = opts.maxPendingSessions;
+  const store = opts.sessionStore ?? new InMemoryEscrowSessionStore(pendingTtlMs);
+
+  // Start the periodic sweep only on the default in-memory store (custom stores
+  // manage their own sweep if they want one).
+  if (!opts.sessionStore && store instanceof InMemoryEscrowSessionStore) {
+    store.startSweep();
+  }
 
   /**
    * In-flight guard: set of orderIds currently being submitted to chain.
@@ -396,6 +485,13 @@ export function createEscrowRouter(opts: EscrowRouterOptions): Router {
       }
 
       // Create session (assigns random orderId)
+      // Cap check: prevent unbounded memory growth from unauthenticated callers.
+      if (maxPendingSessions !== undefined && store instanceof InMemoryEscrowSessionStore) {
+        if (store.pendingCount() >= maxPendingSessions) {
+          sendApiError(res, 503, 'Too many pending sessions. Please try again later.');
+          return;
+        }
+      }
       const session = await store.create({
         payerAddress,
         merchantAddress,
@@ -449,7 +545,15 @@ export function createEscrowRouter(opts: EscrowRouterOptions): Router {
 
       const session = await store.get(orderId ?? '');
       if (!session) {
-        sendApiError(res, 404, 'Escrow session not found');
+        // Check if the session existed but was evicted for TTL (410 vs 404).
+        const isExpired = store instanceof InMemoryEscrowSessionStore
+          ? store.checkExpiredPending(orderId ?? '')
+          : false;
+        if (isExpired) {
+          sendApiError(res, 410, 'Escrow session has expired. Please create a new session.');
+        } else {
+          sendApiError(res, 404, 'Escrow session not found');
+        }
         return;
       }
       if (session.status !== 'pending') {
@@ -1534,6 +1638,36 @@ export function createEscrowRouterFromEnv(
     }
   }
 
+  // Parse ESCROW_PENDING_TTL_MS (default 1 hour).
+  let pendingTtlMs: number | undefined;
+  const rawPendingTtl = process.env['ESCROW_PENDING_TTL_MS'];
+  if (rawPendingTtl !== undefined) {
+    const parsed = Number(rawPendingTtl);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      console.error(
+        `[escrow] ESCROW_PENDING_TTL_MS="${rawPendingTtl}" is invalid. ` +
+        'Must be a positive integer (milliseconds). Exiting.',
+      );
+      process.exit(1);
+    }
+    pendingTtlMs = parsed;
+  }
+
+  // Parse ESCROW_MAX_PENDING_SESSIONS (default unlimited).
+  let maxPendingSessions: number | undefined;
+  const rawMaxPending = process.env['ESCROW_MAX_PENDING_SESSIONS'];
+  if (rawMaxPending !== undefined) {
+    const parsed = Number(rawMaxPending);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      console.error(
+        `[escrow] ESCROW_MAX_PENDING_SESSIONS="${rawMaxPending}" is invalid. ` +
+        'Must be a positive integer. Exiting.',
+      );
+      process.exit(1);
+    }
+    maxPendingSessions = parsed;
+  }
+
   return createEscrowRouter({
     contractId,
     network,
@@ -1543,6 +1677,8 @@ export function createEscrowRouterFromEnv(
     ...(defaultTimeoutLedgers !== undefined ? { defaultTimeoutLedgers } : {}),
     ...(allowedMerchantAddresses ? { allowedMerchantAddresses } : {}),
     ...(allowedTokenContractIds ? { allowedTokenContractIds } : {}),
+    ...(pendingTtlMs !== undefined ? { pendingTtlMs } : {}),
+    ...(maxPendingSessions !== undefined ? { maxPendingSessions } : {}),
   });
 }
 
