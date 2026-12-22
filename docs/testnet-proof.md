@@ -1,5 +1,7 @@
 # Escrow Testnet Proof
 
+> **Note (issue #205):** A fabricated "Extended coverage — Run 2026-12-27" section that appeared in an earlier version of this file has been removed. The current Run 2 section (2026-12-20) contains only real, RPC-verified data. See [issue #205](https://github.com/joshuaodoh122-hub/stellarflow-checkout/issues/205) for details.
+
 This file records the live testnet run of the StellarFlow Soroban escrow integration.
 
 **Run date:** 2026-11-23  
