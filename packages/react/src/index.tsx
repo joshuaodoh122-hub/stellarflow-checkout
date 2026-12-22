@@ -45,6 +45,33 @@ export interface ErrorDetail {
   message: string;
 }
 
+/** Detail carried by stellarflow:expired events. */
+export interface ExpiredDetail {
+  orderId: string;
+}
+
+/** Subset of the widget's WIDGET_STRINGS keys that callers may override. */
+export interface WidgetStrings {
+  triggerLabel?: string;
+  preparingCheckout?: string;
+  waitingForPayment?: string;
+  paymentConfirmed?: string;
+  quoteExpired?: string;
+  overpaidConfirmed?: string;
+  connectionLost?: string;
+  buildingTransaction?: string;
+  checkYourWallet?: string;
+  submittingToNetwork?: string;
+  submittedWaiting?: string;
+  paymentIssue?: string;
+  payWithButton?: string;
+  payButtonHint?: string;
+  walletIntro?: string;
+  scanQrLabel?: string;
+  openInWallet?: string;
+  paid?: string;
+}
+
 export interface StellarFlowCheckoutProps {
   /** Base URL of your StellarFlow server (required). */
   apiUrl: string;
@@ -64,6 +91,19 @@ export interface StellarFlowCheckoutProps {
    * loss, and submission errors.
    */
   onError?: (detail: ErrorDetail) => void;
+  /** Called when a stellarflow:expired event fires (quote TTL elapsed). */
+  onExpired?: (detail: ExpiredDetail) => void;
+  /**
+   * Visual theme for the widget modal. Passed as data-theme on the container.
+   * Defaults to 'light'.
+   */
+  theme?: 'light' | 'dark';
+  /**
+   * Override individual user-visible strings rendered by the widget.
+   * JSON-serialised and passed as data-strings on the container.
+   * Unknown keys are ignored by the widget.
+   */
+  strings?: Partial<WidgetStrings>;
 }
 
 // ─── StellarFlow global declaration ──────────────────────────────────────────
@@ -97,6 +137,9 @@ export function StellarFlowCheckout({
   onPaid,
   onReview,
   onError,
+  onExpired,
+  theme,
+  strings,
 }: StellarFlowCheckoutProps): React.ReactElement {
   // useId() produces a stable, unique string per component instance.
   // We sanitise it into a valid CSS class name (no colons or other illegal chars).
@@ -110,11 +153,13 @@ export function StellarFlowCheckout({
   const onPaidRef = useRef(onPaid);
   const onReviewRef = useRef(onReview);
   const onErrorRef = useRef(onError);
+  const onExpiredRef = useRef(onExpired);
 
   // Update refs on every render so they always point to the current callbacks.
   onPaidRef.current = onPaid;
   onReviewRef.current = onReview;
   onErrorRef.current = onError;
+  onExpiredRef.current = onExpired;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -135,9 +180,15 @@ export function StellarFlowCheckout({
       onErrorRef.current?.((e as CustomEvent<ErrorDetail>).detail);
     };
 
+    // Forward stellarflow:expired to the onExpired prop via ref.
+    const handleExpired = (e: Event) => {
+      onExpiredRef.current?.((e as CustomEvent<ExpiredDetail>).detail);
+    };
+
     container.addEventListener('stellarflow:paid', handlePaid);
     container.addEventListener('stellarflow:review', handleReview);
     container.addEventListener('stellarflow:error', handleError);
+    container.addEventListener('stellarflow:expired', handleExpired);
 
     // Initialise the widget scoped to this instance's class selector.
     if (typeof window !== 'undefined' && window.StellarFlow?.init) {
@@ -148,6 +199,7 @@ export function StellarFlowCheckout({
       container.removeEventListener('stellarflow:paid', handlePaid);
       container.removeEventListener('stellarflow:review', handleReview);
       container.removeEventListener('stellarflow:error', handleError);
+      container.removeEventListener('stellarflow:expired', handleExpired);
 
       // Destroy the vanilla widget before React re-initialises it or removes
       // this container. This closes any open checkout modal and stops polling
@@ -163,7 +215,7 @@ export function StellarFlowCheckout({
   // Callback refs deliberately stay out of this list: changing a callback
   // must not tear down an active checkout. Payment configuration changes do
   // destroy the old checkout (closing its modal) and initialise a fresh one.
-  }, [apiUrl, fiatAmount, asset, label, instanceClass]);
+  }, [apiUrl, fiatAmount, asset, label, theme, strings, instanceClass]);
 
   return (
     <div
@@ -174,6 +226,8 @@ export function StellarFlowCheckout({
       data-fiat-amount={String(fiatAmount)}
       data-asset={asset}
       data-label={label}
+      data-theme={theme ?? 'light'}
+      data-strings={strings !== undefined ? JSON.stringify(strings) : undefined}
     />
   );
 }

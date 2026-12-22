@@ -322,4 +322,113 @@ describe('StellarFlowCheckout', () => {
     expect(document.body.contains(modal)).toBe(false);
   });
 
+  // ── onExpired ──────────────────────────────────────────────────────────────
+
+  it('forwards stellarflow:expired events to onExpired with detail', () => {
+    const onExpired = jest.fn();
+    const { container } = render(<StellarFlowCheckout {...BASE_PROPS} onExpired={onExpired} />);
+    const el = findContainer(container);
+
+    act(() => {
+      dispatch(el, 'stellarflow:expired', { orderId: 'exp-123' });
+    });
+
+    expect(onExpired).toHaveBeenCalledTimes(1);
+    expect(onExpired).toHaveBeenCalledWith({ orderId: 'exp-123' });
+  });
+
+  it('does not call onExpired after unmount', () => {
+    const onExpired = jest.fn();
+    const { container, unmount } = render(
+      <StellarFlowCheckout {...BASE_PROPS} onExpired={onExpired} />,
+    );
+    const el = findContainer(container);
+
+    act(() => { unmount(); });
+
+    act(() => {
+      dispatch(el, 'stellarflow:expired', { orderId: 'after-unmount' });
+    });
+
+    expect(onExpired).not.toHaveBeenCalled();
+  });
+
+  it('re-rendered onExpired callback is the one invoked by later events', () => {
+    const firstOnExpired = jest.fn();
+    const secondOnExpired = jest.fn();
+    const { container, rerender } = render(
+      <StellarFlowCheckout {...BASE_PROPS} onExpired={firstOnExpired} />,
+    );
+    const el = findContainer(container);
+
+    rerender(<StellarFlowCheckout {...BASE_PROPS} onExpired={secondOnExpired} />);
+
+    act(() => {
+      dispatch(el, 'stellarflow:expired', { orderId: 'latest-callback' });
+    });
+
+    expect(secondOnExpired).toHaveBeenCalledTimes(1);
+    expect(secondOnExpired).toHaveBeenCalledWith({ orderId: 'latest-callback' });
+    expect(firstOnExpired).not.toHaveBeenCalled();
+  });
+
+  // ── theme prop ──────────────────────────────────────────────────────────────
+
+  it('renders data-theme="dark" when theme="dark" is passed', () => {
+    const { container } = render(<StellarFlowCheckout {...BASE_PROPS} theme="dark" />);
+    const el = findContainer(container);
+    expect(el.getAttribute('data-theme')).toBe('dark');
+  });
+
+  it('renders data-theme="light" when theme is omitted', () => {
+    const { container } = render(<StellarFlowCheckout {...BASE_PROPS} />);
+    const el = findContainer(container);
+    expect(el.getAttribute('data-theme')).toBe('light');
+  });
+
+  it('re-initialises when theme changes', () => {
+    const { container, rerender } = render(<StellarFlowCheckout {...BASE_PROPS} theme="light" />);
+    const el = findContainer(container);
+
+    rerender(<StellarFlowCheckout {...BASE_PROPS} theme="dark" />);
+
+    expect(el.getAttribute('data-theme')).toBe('dark');
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(initSpy).toHaveBeenCalledTimes(2);
+  });
+
+  // ── strings prop ────────────────────────────────────────────────────────────
+
+  it('serialises strings prop as JSON in data-strings', () => {
+    const strings = { triggerLabel: 'Pagar con Stellar', paymentConfirmed: '¡Pago recibido!' };
+    const { container } = render(<StellarFlowCheckout {...BASE_PROPS} strings={strings} />);
+    const el = findContainer(container);
+
+    const raw = el.getAttribute('data-strings');
+    expect(raw).not.toBeNull();
+    const parsed = JSON.parse(raw!);
+    expect(parsed.triggerLabel).toBe('Pagar con Stellar');
+    expect(parsed.paymentConfirmed).toBe('¡Pago recibido!');
+  });
+
+  it('omits data-strings entirely when strings prop is not supplied', () => {
+    const { container } = render(<StellarFlowCheckout {...BASE_PROPS} />);
+    const el = findContainer(container);
+    expect(el.getAttribute('data-strings')).toBeNull();
+  });
+
+  it('re-initialises when strings prop changes', () => {
+    const { container, rerender } = render(
+      <StellarFlowCheckout {...BASE_PROPS} strings={{ triggerLabel: 'Pay' }} />,
+    );
+    const el = findContainer(container);
+
+    rerender(<StellarFlowCheckout {...BASE_PROPS} strings={{ triggerLabel: 'Bezahlen' }} />);
+
+    const raw = el.getAttribute('data-strings');
+    expect(JSON.parse(raw!).triggerLabel).toBe('Bezahlen');
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+    expect(initSpy).toHaveBeenCalledTimes(2);
+  });
+
 });
