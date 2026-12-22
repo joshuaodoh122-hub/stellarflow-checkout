@@ -19,7 +19,7 @@
  *   - A repeated init() on the same element keeps exactly one live instance
  */
 
-import { init, destroy, StellarFlowWidget, WIDGET_STRINGS } from '../widget.js';
+import { init, destroy, StellarFlowWidget, WIDGET_STRINGS, ApiFetchError } from '../widget.js';
 import { StellarWalletsKit } from '@creit.tech/stellar-wallets-kit/sdk';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -707,12 +707,15 @@ describe('startPolling failure budget', () => {
     for (let i = 0; i < 10; i++) await Promise.resolve();
   }
 
+  // Advance fake time and flush all microtasks. The backoff caps at 60 s so
+  // advancing by 65 s guarantees the pending timer always fires regardless of
+  // where in the backoff schedule we are.
   async function tickPollInterval() {
-    jest.advanceTimersByTime(3000);
+    jest.advanceTimersByTime(65_000);
     await flushMicrotasks();
   }
 
-  it('four consecutive failed polls keep polling and leave the spinner state intact', async () => {
+  it('failures within the 60 s window keep polling and leave the spinner state intact', async () => {
     jest.useFakeTimers();
     const orderId = 'order-poll-1';
     const { widget, session } = await openPollingCheckout(orderId);
@@ -721,7 +724,9 @@ describe('startPolling failure budget', () => {
     widget.container.addEventListener('stellarflow:error', (e) => errorEvents.push(e.detail));
 
     failAllStatusPolls();
-    for (let i = 0; i < 4; i++) await tickPollInterval();
+    // Advance just under 60 s of continuous failure — terminal threshold not reached.
+    jest.advanceTimersByTime(59_000);
+    await flushMicrotasks();
 
     // Budget not exhausted: polling continues and the UI is untouched.
     expect(widget.pollInterval).not.toBeNull();
@@ -731,7 +736,7 @@ describe('startPolling failure budget', () => {
     expect(statusEl.textContent).toContain('Waiting for payment');
   });
 
-  it('the fifth consecutive failed poll stops polling, renders the error status, and dispatches exactly one error event', async () => {
+  it('failures exceeding 60 s stop polling, render the error status, and dispatch exactly one error event', async () => {
     jest.useFakeTimers();
     const orderId = 'order-poll-2';
     const { widget, session } = await openPollingCheckout(orderId);
@@ -740,6 +745,7 @@ describe('startPolling failure budget', () => {
     widget.container.addEventListener('stellarflow:error', (e) => errorEvents.push(e.detail));
 
     failAllStatusPolls();
+    // Fire enough ticks to exhaust the 60 s failure window.
     for (let i = 0; i < 5; i++) await tickPollInterval();
 
     expect(widget.pollInterval).toBeNull();
@@ -755,7 +761,7 @@ describe('startPolling failure budget', () => {
     expect(errorEvents).toHaveLength(1);
   });
 
-  it('a successful poll between failures resets the consecutive-failure counter', async () => {
+  it('a successful poll between failures resets the failure clock', async () => {
     jest.useFakeTimers();
     const orderId = 'order-poll-3';
     const { widget, session } = await openPollingCheckout(orderId);
@@ -763,25 +769,27 @@ describe('startPolling failure budget', () => {
     const errorEvents = [];
     widget.container.addEventListener('stellarflow:error', (e) => errorEvents.push(e.detail));
 
-    // Two failures, then a success (budget resets), then four more failures —
-    // still below the five-consecutive-failure terminal threshold.
+    // Fail for 50 s (under the 60 s window), then succeed (clock resets), then
+    // fail again for 59 s — still under the window so polling stays active.
     failAllStatusPolls();
-    await tickPollInterval();
-    await tickPollInterval();
+    jest.advanceTimersByTime(50_000);
+    await flushMicrotasks();
 
     succeedStatusPolls();
-    await tickPollInterval();
+    jest.advanceTimersByTime(65_000);
+    await flushMicrotasks();
 
     failAllStatusPolls();
-    for (let i = 0; i < 4; i++) await tickPollInterval();
+    jest.advanceTimersByTime(59_000);
+    await flushMicrotasks();
 
     expect(widget.pollInterval).not.toBeNull();
     expect(errorEvents).toHaveLength(0);
     const statusEl = document.getElementById(`sf-status-${session.orderId}`);
     expect(statusEl.className).toContain('pending');
 
-    // Only a fifth consecutive failure after the reset becomes terminal.
-    await tickPollInterval();
+    // Now exhaust the window after the reset.
+    for (let i = 0; i < 5; i++) await tickPollInterval();
     expect(widget.pollInterval).toBeNull();
     expect(errorEvents).toHaveLength(1);
   });
@@ -837,7 +845,7 @@ describe('stellarflow:expired event (issue #129)', () => {
     // Switch polling to return expired status
     global.fetch = jest.fn().mockResolvedValue(jsonResponse({ status: 'expired' }));
 
-    jest.advanceTimersByTime(3000);
+    jest.advanceTimersByTime(10_000);
     await flushMicrotasks();
 
     expect(expiredEvents).toHaveLength(1);
@@ -876,16 +884,16 @@ describe('stellarflow:expired event (issue #129)', () => {
 
     global.fetch = jest.fn().mockResolvedValue(jsonResponse({ status: 'expired' }));
 
-    jest.advanceTimersByTime(3000);
+    jest.advanceTimersByTime(10_000);
     await flushMicrotasks();
 
     // Polling should have stopped
     expect(widget.pollInterval).toBeNull();
 
     // Additional ticks must not fire additional events
-    jest.advanceTimersByTime(3000);
+    jest.advanceTimersByTime(10_000);
     await flushMicrotasks();
-    jest.advanceTimersByTime(3000);
+    jest.advanceTimersByTime(10_000);
     await flushMicrotasks();
 
     expect(expiredEvents).toHaveLength(1);
@@ -1234,5 +1242,155 @@ describe('repeated init() on the same element', () => {
     // first instance should have been destroyed (pollInterval cleared)
     expect(first.pollInterval).toBeNull();
     jest.useRealTimers();
+  });
+});
+
+// ─── Polling improvements (#169) ──────────────────────────────────────────────
+
+describe('Polling resilience', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    document.body.innerHTML = '';
+    document.head.innerHTML = '';
+    // Reset document.hidden to default (visible)
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+  });
+
+  it('no fetch calls happen while document.hidden', async () => {
+    jest.useFakeTimers();
+    // Simulate hidden tab before widget starts
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+
+    const container = makeContainer();
+    const widget = new StellarFlowWidget(container, {
+      apiUrl: 'https://store.example.com',
+      fiatAmount: '9.99',
+      asset: 'XLM',
+      label: 'Test',
+    });
+    widget.sessionData = { orderId: 'order-hidden-1' };
+
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ status: 'pending' }),
+    });
+    global.fetch = fetchMock;
+
+    widget.startPolling();
+
+    // Advance time well past one polling interval
+    jest.advanceTimersByTime(10_000);
+    // Flush microtasks
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    widget.stopPolling();
+  });
+
+  it('a visibilitychange to visible triggers an immediate tick', async () => {
+    jest.useFakeTimers();
+    // Start visible so the first scheduled tick fires
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+
+    const container = makeContainer();
+    const widget = new StellarFlowWidget(container, {
+      apiUrl: 'https://store.example.com',
+      fiatAmount: '9.99',
+      asset: 'XLM',
+      label: 'Test',
+    });
+    widget.sessionData = { orderId: 'order-vis-1' };
+
+    let callCount = 0;
+    jest.spyOn(global, 'fetch').mockImplementation(async () => {
+      callCount++;
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ status: 'pending' }) };
+    });
+
+    widget.startPolling();
+
+    // Advance enough to fire the initial scheduled tick
+    jest.advanceTimersByTime(10_000);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    const countAfterFirst = callCount;
+    expect(countAfterFirst).toBeGreaterThanOrEqual(1);
+
+    // Simulate tab going hidden, then coming back
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    // Clear the pending scheduled timer by advancing past it
+    jest.advanceTimersByTime(70_000);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    // Now simulate becoming visible — the visibilitychange event should trigger a tick
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    expect(callCount).toBeGreaterThan(countAfterFirst);
+
+    widget.stopPolling();
+    global.fetch.mockRestore();
+  });
+
+  it('ApiFetchError carries status and retryAfterMs', () => {
+    const err = new ApiFetchError('Too Many Requests', 429, 10_000);
+    expect(err.status).toBe(429);
+    expect(err.retryAfterMs).toBe(10_000);
+    expect(err.name).toBe('ApiFetchError');
+    expect(err.message).toBe('Too Many Requests');
+  });
+
+  it('ApiFetchError with null retryAfterMs stores null', () => {
+    const err = new ApiFetchError('Network error', 0, null);
+    expect(err.status).toBe(0);
+    expect(err.retryAfterMs).toBeNull();
+  });
+
+  it('429 responses do not count toward terminal failure and honour Retry-After', async () => {
+    jest.useFakeTimers();
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+
+    const container = makeContainer();
+    const widget = new StellarFlowWidget(container, {
+      apiUrl: 'https://store.example.com',
+      fiatAmount: '9.99',
+      asset: 'XLM',
+      label: 'Test',
+    });
+    widget.sessionData = { orderId: 'order-429-1' };
+    // Fake a status element so setStatus doesn't throw
+    const statusEl = document.createElement('div');
+    statusEl.id = `sf-status-order-429-1`;
+    document.body.appendChild(statusEl);
+
+    const errorEvents = [];
+    container.addEventListener('stellarflow:error', (e) => errorEvents.push(e.detail));
+
+    // Every poll returns HTTP 429 with Retry-After header.
+    // apiFetch reads headers and throws ApiFetchError with status=429.
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: { get: (name) => name.toLowerCase() === 'retry-after' ? '5' : null },
+      json: async () => ({ error: 'Too Many Requests' }),
+    });
+
+    widget.startPolling();
+
+    // Advance far past 60 s — 429s should not trigger terminal failure
+    for (let i = 0; i < 10; i++) {
+      jest.advanceTimersByTime(70_000);
+      for (let j = 0; j < 10; j++) await Promise.resolve();
+    }
+
+    expect(widget.pollInterval).not.toBeNull();
+    expect(errorEvents).toHaveLength(0);
+
+    widget.stopPolling();
   });
 });
