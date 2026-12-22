@@ -189,6 +189,102 @@ describe('SqliteEscrowSessionStore — shared contract', () => {
   });
 });
 
+// ─── Pending TTL eviction ─────────────────────────────────────────────────────
+
+describe('InMemoryEscrowSessionStore — pending TTL eviction', () => {
+  it('get() returns undefined for a pending session past its TTL', async () => {
+    const store = new InMemoryEscrowSessionStore(100); // 100 ms TTL
+    const session = await store.create(makeParams());
+
+    // Should be visible immediately
+    expect(await store.get(session.orderId)).toBeDefined();
+
+    // Wait past TTL
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Should be invisible now
+    expect(await store.get(session.orderId)).toBeUndefined();
+  });
+
+  it('deposited sessions are never evicted regardless of age', async () => {
+    const store = new InMemoryEscrowSessionStore(100); // 100 ms TTL
+    const session = await store.create(makeParams());
+
+    // Promote to deposited
+    await store.update(session.orderId, { status: 'deposited' });
+
+    // Wait past the pending TTL
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Must still be visible
+    const fetched = await store.get(session.orderId);
+    expect(fetched).toBeDefined();
+    expect(fetched?.status).toBe('deposited');
+  });
+
+  it('checkExpiredPending returns true for an expired pending session', async () => {
+    const store = new InMemoryEscrowSessionStore(100);
+    const session = await store.create(makeParams());
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(store.checkExpiredPending(session.orderId)).toBe(true);
+  });
+
+  it('checkExpiredPending returns false for a non-expired pending session', async () => {
+    const store = new InMemoryEscrowSessionStore(60_000); // 1-minute TTL
+    const session = await store.create(makeParams());
+
+    expect(store.checkExpiredPending(session.orderId)).toBe(false);
+  });
+
+  it('checkExpiredPending returns false for a deposited session past the TTL window', async () => {
+    const store = new InMemoryEscrowSessionStore(100);
+    const session = await store.create(makeParams());
+    await store.update(session.orderId, { status: 'deposited' });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    // deposited sessions are not "expired pending"
+    expect(store.checkExpiredPending(session.orderId)).toBe(false);
+  });
+
+  it('pendingCount() reflects sessions currently in pending status', async () => {
+    const store = new InMemoryEscrowSessionStore(60_000);
+    expect(store.pendingCount()).toBe(0);
+
+    const s1 = await store.create(makeParams());
+    expect(store.pendingCount()).toBe(1);
+
+    await store.create(makeParams());
+    expect(store.pendingCount()).toBe(2);
+
+    // After promoting one to deposited, count drops
+    await store.update(s1.orderId, { status: 'deposited' });
+    expect(store.pendingCount()).toBe(1);
+  });
+
+  it('startSweep() removes expired pending sessions on the next tick', async () => {
+    const store = new InMemoryEscrowSessionStore(50); // 50 ms TTL
+    const session = await store.create(makeParams());
+
+    // Start sweep with a very short interval
+    store.startSweep(30);
+
+    // Session is visible before TTL
+    expect(await store.get(session.orderId)).toBeDefined();
+
+    // Wait for TTL + at least one sweep interval
+    await new Promise((r) => setTimeout(r, 200));
+
+    // After the sweep the entry should be gone — checkExpiredPending returns false
+    // (entry was deleted by the sweep, not just hidden by lazy eviction)
+    expect(store.checkExpiredPending(session.orderId)).toBe(false);
+
+    store.stopSweep();
+  });
+});
+
 // ─── SqliteEscrowSessionStore — restart simulation ──────────────────────────
 
 describe('SqliteEscrowSessionStore — restart simulation', () => {
