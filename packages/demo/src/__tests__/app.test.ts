@@ -78,6 +78,48 @@ describe('resolveDemoConfig', () => {
     ).toThrow('STELLAR_NETWORK must be "testnet" or "mainnet"');
   });
 
+  describe('SESSIONS_API_KEY on mainnet', () => {
+    let warnSpy: jest.SpyInstance;
+    beforeEach(() => {
+      warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      warnSpy.mockRestore();
+    });
+
+    test('throws on mainnet when SESSIONS_API_KEY is unset', () => {
+      expect(() =>
+        resolveDemoConfig({ MERCHANT_ADDRESS: MERCHANT, STELLAR_NETWORK: 'mainnet' }),
+      ).toThrow('SESSIONS_API_KEY is not set while STELLAR_NETWORK=mainnet');
+    });
+
+    test('throws on mainnet when SESSIONS_API_KEY is empty', () => {
+      expect(() =>
+        resolveDemoConfig({
+          MERCHANT_ADDRESS: MERCHANT,
+          STELLAR_NETWORK: 'mainnet',
+          SESSIONS_API_KEY: '',
+        }),
+      ).toThrow('SESSIONS_API_KEY is not set while STELLAR_NETWORK=mainnet');
+    });
+
+    test('resolves on mainnet when SESSIONS_API_KEY is set', () => {
+      const cfg = resolveDemoConfig({
+        MERCHANT_ADDRESS: MERCHANT,
+        STELLAR_NETWORK: 'mainnet',
+        SESSIONS_API_KEY: 'mainnet-sessions-secret',
+      });
+      expect(cfg.network).toBe('mainnet');
+      expect(cfg.sessionsApiKey).toBe('mainnet-sessions-secret');
+    });
+
+    test('still resolves on testnet without SESSIONS_API_KEY', () => {
+      const cfg = resolveDemoConfig({ MERCHANT_ADDRESS: MERCHANT, STELLAR_NETWORK: 'testnet' });
+      expect(cfg.network).toBe('testnet');
+      expect(cfg.sessionsApiKey).toBeUndefined();
+    });
+  });
+
   test('resolves defaults for port, TTL, sweep interval', () => {
     const cfg = resolveDemoConfig(MINIMAL_ENV);
     expect(cfg.port).toBe(3000);

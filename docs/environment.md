@@ -26,7 +26,7 @@ The server exits at startup when a required variable is missing or invalid.
 | `QUOTE_TTL_MS` | `180000` (3 minutes) | Quote time-to-live in milliseconds. Quotes older than this are rejected. |
 | `QUOTE_USDC_MODE` | `pegged` | `pegged` — USDC is always quoted at exactly $1.00; `market` — USDC is priced from the configured price source and quote fails with `PegDriftError` when the price deviates from $1.00 by more than `QUOTE_USDC_MAX_PEG_DRIFT`. |
 | `QUOTE_USDC_MAX_PEG_DRIFT` | `0.02` | Maximum tolerated `|USDC market price − $1.00|` in dollars before market mode refuses to quote. Only active when `QUOTE_USDC_MODE=market`. |
-| `SESSIONS_API_KEY` | — | Bearer token required on `GET /api/sessions`. Leave unset to keep the endpoint open (development only). |
+| `SESSIONS_API_KEY` | — | Bearer token required on `GET /api/sessions`. Leave unset to keep the endpoint open (testnet / development only). **Required when `STELLAR_NETWORK=mainnet`:** the server refuses to start without it, because the endpoint lists every order's label, asset, amount and status. |
 | `CORS_ORIGIN` | (same-origin) | Allowed `Access-Control-Allow-Origin` value. Unset means same-origin; set to `*` or a specific origin for cross-origin widget deployments. |
 | `CURSOR_FILE` | `./horizon-cursor.txt` relative to the demo package | Path where the Horizon SSE paging token is persisted across restarts. Point to a persistent volume in production (e.g. `/var/data/horizon-cursor.txt` on Render). |
 | `SESSION_STORE` | `memory` | `memory` — in-memory store, lost on restart (development only); `sqlite` — persistent SQLite backed by `SQLITE_DB_PATH`. |

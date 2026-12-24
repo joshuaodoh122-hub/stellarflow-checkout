@@ -428,7 +428,9 @@ cp packages/demo/.env.example packages/demo/.env
 
 For mainnet, fund a real account via any exchange or wallet and set
 `STELLAR_NETWORK=mainnet`. The server logs a startup warning when mainnet
-is selected.
+is selected. On mainnet you must also set `SESSIONS_API_KEY`; otherwise the
+server exits with `ERROR: SESSIONS_API_KEY is not set while STELLAR_NETWORK=mainnet`,
+because `GET /api/sessions` would expose every order without it.
 
 ---
 
