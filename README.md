@@ -691,8 +691,11 @@ cd packages/server && npm test
 
 1. Set `STELLAR_NETWORK=mainnet` in your `.env`
 2. Set `MERCHANT_ADDRESS` to a funded mainnet Stellar account
-3. Acknowledge the warning printed at server startup
-4. Update your CSP to allow `https://horizon.stellar.org`
+3. Set `SESSIONS_API_KEY` to a long random secret (e.g. `openssl rand -hex 32`).
+   `GET /api/sessions` lists every order, so the demo server refuses to start on
+   mainnet without this key.
+4. Acknowledge the warning printed at server startup
+5. Update your CSP to allow `https://horizon.stellar.org`
 
 ---
 
