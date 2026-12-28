@@ -32,7 +32,7 @@ export interface DemoConfig {
   usdcMode: 'pegged' | 'market';
   /** Maximum USDC peg drift in USD before market mode refuses to quote */
   usdcMaxPegDrift: number;
-  /** Optional key to protect GET /api/sessions */
+  /** Key protecting GET /api/sessions (optional on testnet, required on mainnet) */
   sessionsApiKey: string | undefined;
   /** CORS allowed origin; `false` means same-origin */
   corsOrigin: string | false;
@@ -40,7 +40,13 @@ export interface DemoConfig {
   cursorFile: string;
   /** Session store backend: 'memory' | 'sqlite' */
   sessionStore: 'memory' | 'sqlite';
-  /** SQLite database path (used only when sessionStore='sqlite') */
+  /**
+   * Escrow checkout session store backend: 'memory' | 'sqlite'.
+   * SQLite reuses SQLITE_DB_PATH (shared with the classic session and
+   * idempotency stores), so escrow sessions survive a server restart.
+   */
+  escrowSessionStore: 'memory' | 'sqlite';
+  /** SQLite database path (used only when a sqlite backend is selected) */
   sqliteDbPath: string;
   /** Price source backend: 'coingecko' | 'reflector' */
   priceSource: 'coingecko' | 'reflector';
@@ -69,7 +75,8 @@ function isLocalOriginDomain(domain: string): boolean {
  * Validate and resolve all demo environment variables into a typed config.
  *
  * Throws `Error` on fatal misconfiguration (missing/placeholder
- * MERCHANT_ADDRESS, invalid STELLAR_NETWORK, invalid ESCROW_CONTRACT_ID,
+ * MERCHANT_ADDRESS, invalid STELLAR_NETWORK, missing SESSIONS_API_KEY on
+ * mainnet, invalid ESCROW_CONTRACT_ID,
  * missing REFLECTOR_CONTRACT_ID when priceSource=reflector, invalid
  * QUOTE_USDC_MODE, invalid QUOTE_USDC_MAX_PEG_DRIFT).
  *
@@ -173,6 +180,17 @@ export function resolveDemoConfig(env: NodeJS.ProcessEnv): DemoConfig {
   // ─── Sessions / CORS ────────────────────────────────────────────────────────
 
   const sessionsApiKey = env.SESSIONS_API_KEY || undefined;
+  // GET /api/sessions lists every order's label, asset, amount and status and
+  // is open when no key is set. That is acceptable on testnet; on mainnet it
+  // would leak real merchant order data, so refuse to start without a key.
+  if (network === 'mainnet' && !sessionsApiKey) {
+    throw new Error(
+      'ERROR: SESSIONS_API_KEY is not set while STELLAR_NETWORK=mainnet.\n' +
+      '  GET /api/sessions lists every order and is open without a key.\n' +
+      '  Set SESSIONS_API_KEY to a long random secret in packages/demo/.env before\n' +
+      '  starting the server on mainnet (e.g. `openssl rand -hex 32`).',
+    );
+  }
   const corsOrigin: string | false = (env.CORS_ORIGIN as string | undefined) ?? false;
 
   // ─── Cursor / session store ─────────────────────────────────────────────────
@@ -184,6 +202,15 @@ export function resolveDemoConfig(env: NodeJS.ProcessEnv): DemoConfig {
   const sessionStoreRaw = env.SESSION_STORE ?? 'memory';
   const sessionStore = (
     sessionStoreRaw === 'sqlite' ? 'sqlite' : 'memory'
+  ) as 'memory' | 'sqlite';
+
+  // Escrow checkout sessions can persist independently of the classic
+  // checkout store: funds sit in the on-chain escrow contract either way, but
+  // only a persistent store lets the server keep validating submits and
+  // settling those sessions after a restart.
+  const escrowSessionStoreRaw = env.ESCROW_SESSION_STORE ?? 'memory';
+  const escrowSessionStore = (
+    escrowSessionStoreRaw === 'sqlite' ? 'sqlite' : 'memory'
   ) as 'memory' | 'sqlite';
 
   const sqliteDbPath = env.SQLITE_DB_PATH ?? './stellarflow-sessions.db';
@@ -235,6 +262,7 @@ export function resolveDemoConfig(env: NodeJS.ProcessEnv): DemoConfig {
     corsOrigin,
     cursorFile,
     sessionStore,
+    escrowSessionStore,
     sqliteDbPath,
     priceSource,
     reflectorContractId,

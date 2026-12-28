@@ -33,13 +33,16 @@ import {
   QuoteService,
   type Asset,
   type StellarNetwork,
+  type PaymentStatus,
   USDC_ISSUERS,
   HORIZON_URLS,
   NETWORK_PASSPHRASES,
+  toStroops,
 } from '@stellarflow/core';
 import type { SessionManager } from './session-manager';
 import { timingSafeEqualStrings } from './auth';
 import { buildPaymentTx } from './tx-builder';
+import { mapHorizonSubmitError } from './horizon-error';
 
 // ─── Shared error helper ───────────────────────────────────────────────────────
 
@@ -186,11 +189,15 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
       // NOTE: status may change as a side effect of this GET call.
       // Transition both pending and submitting sessions to expired once their
       // quote window has closed, so clients get a definitive terminal state.
+      // markExpired uses transitionStatus internally, guarding against overwriting
+      // a newer terminal status (e.g. 'paid') set by the Horizon listener between
+      // the get() call above and here. It fires quote.expired exactly once even
+      // when the sweep races with this GET call.
       if (
         (session.status === 'pending' || session.status === 'submitting') &&
         Date.now() > session.expiresAt
       ) {
-        await sessionManager.updateStatus(orderIdBig, 'expired');
+        await sessionManager.markExpired(orderIdBig);
         session = { ...session, status: 'expired' };
       }
 
@@ -398,9 +405,17 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
         return;
       }
 
-      // Validate amount — normalise to 7dp for comparison
-      const normalise = (s: string) => parseFloat(s).toFixed(7);
-      if (normalise(paymentOp.amount) !== normalise(session.amount)) {
+      // Validate amount — use toStroops for exact fixed-point comparison
+      let sessionStroops: bigint;
+      let opStroops: bigint;
+      try {
+        sessionStroops = toStroops(session.amount);
+        opStroops = toStroops(paymentOp.amount);
+      } catch {
+        sendApiError(res, 400, `Transaction amount mismatch: expected ${session.amount}, got ${paymentOp.amount}`);
+        return;
+      }
+      if (opStroops !== sessionStroops) {
         sendApiError(res, 400, `Transaction amount mismatch: expected ${session.amount}, got ${paymentOp.amount}`);
         return;
       }
@@ -418,8 +433,11 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
       try {
         submitResult = await horizonServer.submitTransaction(tx);
       } catch (horizonErr) {
-        // Submission failed — roll back to pending so the customer can retry.
-        await sessionManager.updateStatus(orderIdBig, 'pending');
+        // Submission failed — roll back to pending only if the session is still
+        // 'submitting'. If the Horizon listener already marked it 'paid' while
+        // this call was in flight (e.g. the tx was accepted but the response
+        // timed out), transitionStatus returns false and the paid status is kept.
+        await sessionManager.transitionStatus(orderIdBig, ['submitting'], 'pending');
         throw horizonErr;
       }
 
@@ -429,6 +447,17 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const mapped = mapHorizonSubmitError(err);
+      if (mapped) {
+        sendApiError(
+          res,
+          mapped.status,
+          mapped.message,
+          mapped.code,
+          mapped.resultCodes ? { resultCodes: mapped.resultCodes } : undefined,
+        );
+        return;
+      }
       if (message.includes('transaction') || message.includes('horizon')) {
         sendApiError(res, 400, `Transaction submission failed: ${message}`);
         return;
@@ -451,9 +480,74 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
       }
     }
     try {
-      const sessions = await sessionManager.listSessions();
+      // ── Query parameter parsing ────────────────────────────────────────────
+      const rawStatus = _req.query['status'];
+      const rawLimit  = _req.query['limit'];
+      const rawCursor = _req.query['cursor'];
+
+      const VALID_STATUSES: PaymentStatus[] = [
+        'pending', 'submitting', 'paid', 'expired',
+        'underpayment', 'wrong_asset', 'review_required', 'overpaid',
+      ];
+
+      // status — comma-separated or repeated query param
+      let statuses: PaymentStatus[] | undefined;
+      if (rawStatus !== undefined) {
+        const requested = (Array.isArray(rawStatus) ? rawStatus : [rawStatus])
+          .flatMap((s) => (typeof s === 'string' ? s.split(',') : []))
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const invalid = requested.filter((s) => !VALID_STATUSES.includes(s as PaymentStatus));
+        if (invalid.length > 0) {
+          sendApiError(res, 400, `Invalid status value(s): ${invalid.join(', ')}`);
+          return;
+        }
+        statuses = requested as PaymentStatus[];
+      }
+
+      // limit — default 100, max 500
+      const DEFAULT_LIMIT = 100;
+      const MAX_LIMIT = 500;
+      let limit = DEFAULT_LIMIT;
+      if (rawLimit !== undefined) {
+        const parsed = parseInt(String(rawLimit), 10);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_LIMIT) {
+          sendApiError(res, 400, `limit must be an integer between 1 and ${MAX_LIMIT}`);
+          return;
+        }
+        limit = parsed;
+      }
+
+      // cursor — orderId of the last item on the previous page
+      let cursor: bigint | undefined;
+      if (rawCursor !== undefined) {
+        try {
+          cursor = BigInt(String(rawCursor));
+        } catch {
+          sendApiError(res, 400, 'cursor must be a valid integer order ID');
+          return;
+        }
+      }
+
+      // ── Fetch ──────────────────────────────────────────────────────────────
+      let sessions;
+      if (statuses !== undefined) {
+        // Use the indexed listByStatus path when a status filter is provided
+        sessions = await sessionManager.listSessionsByStatus(statuses, { limit: limit + 1, cursor });
+      } else {
+        // No status filter — use the full list (always first page style)
+        // We pass limit+1 to detect whether there is a next page
+        const all = await sessionManager.listSessionsByStatus(VALID_STATUSES, { limit: limit + 1, cursor });
+        sessions = all;
+      }
+
+      // Determine next cursor
+      const hasMore = sessions.length > limit;
+      const page = hasMore ? sessions.slice(0, limit) : sessions;
+      const nextCursor = hasMore ? page[page.length - 1].orderId.toString() : null;
+
       res.json({
-        sessions: sessions.map((s) => ({
+        sessions: page.map((s) => ({
           orderId: s.orderId.toString(),
           label: s.label,
           status: s.status,
@@ -462,6 +556,7 @@ export function createCheckoutRouter(opts: CheckoutRouterOptions): Router {
           expiresAt: new Date(s.expiresAt).toISOString(),
           network: s.network,
         })),
+        nextCursor,
       });
     } catch (err) {
       console.error('[checkout] GET /sessions error:', err);

@@ -135,27 +135,19 @@ Every POST request includes an `X-StellarFlow-Signature: sha256=<hex>` header co
 over the exact JSON body bytes. Merchants should verify this header before processing the
 event.
 
-**Merchant verification snippet (Node.js):**
+**Verification helper (recommended):**
+
+`@stellarflow/server` exports `verifyWebhookSignature(secret, rawBody, signatureHeader)`
+which handles the `sha256=` prefix check, the `timingSafeEqual` comparison, and the
+length-mismatch guard safely. Import it instead of copying the snippet:
 
 ```typescript
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { verifyWebhookSignature } from '@stellarflow/server';
 
-function verifyWebhookSignature(
-  rawBody: Buffer | string,
-  signatureHeader: string,
-  secret: string,
-): boolean {
-  const body = typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8');
-  const expected = `sha256=${createHmac('sha256', secret).update(body, 'utf8').digest('hex')}`;
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(signatureHeader, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-// Express example — use express.raw() to get the raw body bytes:
+// Express — use express.raw() to get the raw body bytes BEFORE JSON parsing.
 app.post('/webhook', express.raw({ type: 'application/json' }), (req, res) => {
   const sig = req.headers['x-stellarflow-signature'] as string;
-  if (!verifyWebhookSignature(req.body, sig, process.env.WEBHOOK_SECRET!)) {
+  if (!verifyWebhookSignature(process.env.WEBHOOK_SECRET!, req.body, sig)) {
     res.status(401).send('Invalid signature');
     return;
   }
@@ -165,11 +157,16 @@ app.post('/webhook', express.raw({ type: 'application/json' }), (req, res) => {
 });
 ```
 
+A complete Express receiver with signature verification, deduplication via
+`X-StellarFlow-Delivery-Id`, and typed event handling is in
+[`docs/examples/webhook-receiver/`](../docs/examples/webhook-receiver/).
+
 **Key points:**
 - Use `express.raw()` (not `express.json()`) so the body is available as a `Buffer`
   before JSON parsing; re-serialising a parsed object may change whitespace and invalidate
   the signature.
-- Use `timingSafeEqual` for the final comparison to prevent timing-oracle attacks.
+- `verifyWebhookSignature` uses `timingSafeEqual` for the final comparison to prevent
+  timing-oracle attacks, and returns `false` safely for missing or malformed headers.
 - The `WEBHOOK_SECRET` must match the secret passed to `createHttpWebhookHandler()` on
   the server side. See `packages/demo/.env.example` for configuration.
 - Each delivery attempt for the same event carries the same `X-StellarFlow-Delivery-Id`
@@ -343,9 +340,9 @@ The same structural checks apply to release and refund submit endpoints (method 
 
 ### Session store persistence
 
-The escrow session store is in-memory. A server restart loses all session state. If a deposit was submitted successfully but the server restarts before the session is updated to `deposited`, the on-chain funds are still safe (held by the contract), but the server will lose knowledge of the session. The `GET /api/escrow/:id` endpoint reconciles with on-chain state, but only if the session object still exists in memory.
+The escrow session store is pluggable (`EscrowSessionStore`): the default `InMemoryEscrowSessionStore` keeps sessions in process memory, and `SqliteEscrowSessionStore` persists them to the SQLite database selected with `ESCROW_SESSION_STORE=sqlite` (it reuses `SQLITE_DB_PATH`, sharing the file with the classic session and idempotency stores). With the SQLite backend a server restart keeps every escrow session — including sessions whose deposit was confirmed but not yet settled — so submits can still be validated and settled against those orders. Amounts are stored as exact decimal strings and the session-id counter is seeded from the highest persisted value, so a restart never re-issues an identifier.
 
-**Mitigation for production:** Replace the in-memory store with a persistent store (SQLite, Postgres) — the same recommendation applies to the classic `SessionStore`.
+With the in-memory default a restart loses session state. On-chain funds remain safe inside the escrow contract, but the server no longer knows those sessions and cannot validate submits for them; `GET /api/escrow/:id` reconciles only sessions that still exist in the store. The same trade-off applies to the classic `SessionStore` (`SESSION_STORE=memory|sqlite`). For production, select the SQLite backend for both stores (or provide your own `EscrowSessionStore` implementation against Postgres or similar) and back `SQLITE_DB_PATH` with a persistent volume.
 
 ### Rate limiting
 

@@ -24,7 +24,7 @@ jobs:
     steps:
       # ── Checkout ───────────────────────────────────────────────────────────
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # ── Rust toolchain ─────────────────────────────────────────────────────
       - name: Install Rust stable
@@ -35,7 +35,7 @@ jobs:
 
       # ── Cargo cache ────────────────────────────────────────────────────────
       - name: Cache Cargo registry + build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -115,7 +115,7 @@ jobs:
 
       # ── Upload WASM artifact ───────────────────────────────────────────────
       - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stellarflow-escrow-wasm
           path: contracts/escrow/target/wasm32v1-none/release/stellarflow_escrow.wasm

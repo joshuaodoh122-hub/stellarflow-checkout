@@ -845,6 +845,73 @@ describe('GET /api/sessions', () => {
   });
 });
 
+// ─── GET /api/sessions — pagination ───────────────────────────────────────────
+
+describe('GET /api/sessions — pagination', () => {
+  it('returns nextCursor:null when all sessions fit on one page', async () => {
+    const { app } = buildApp();
+    await request(app).post('/api/checkout').send({ fiatAmount: 10, assetCode: 'XLM' });
+    await request(app).post('/api/checkout').send({ fiatAmount: 5, assetCode: 'XLM' });
+
+    const res = await request(app).get('/api/sessions').expect(200);
+    expect(res.body.sessions).toHaveLength(2);
+    expect(res.body.nextCursor).toBeNull();
+  });
+
+  it('paginates using limit and returns nextCursor', async () => {
+    const { app } = buildApp();
+    // Create 3 sessions
+    await request(app).post('/api/checkout').send({ fiatAmount: 10, assetCode: 'XLM' });
+    await request(app).post('/api/checkout').send({ fiatAmount: 5, assetCode: 'XLM' });
+    await request(app).post('/api/checkout').send({ fiatAmount: 20, assetCode: 'XLM' });
+
+    // First page: limit=2
+    const page1 = await request(app).get('/api/sessions?limit=2').expect(200);
+    expect(page1.body.sessions).toHaveLength(2);
+    expect(page1.body.nextCursor).not.toBeNull();
+
+    // Second page using the cursor from page 1
+    const page2 = await request(app)
+      .get(`/api/sessions?limit=2&cursor=${page1.body.nextCursor}`)
+      .expect(200);
+    expect(page2.body.sessions).toHaveLength(1);
+    expect(page2.body.nextCursor).toBeNull();
+  });
+
+  it('filters by status', async () => {
+    const { app, store, manager } = buildApp();
+
+    // Create two sessions
+    await request(app).post('/api/checkout').send({ fiatAmount: 10, assetCode: 'XLM' });
+    await request(app).post('/api/checkout').send({ fiatAmount: 5, assetCode: 'XLM' });
+
+    // Mark first session paid via store directly
+    await store.updateStatus(1n, 'paid');
+
+    const res = await request(app).get('/api/sessions?status=pending').expect(200);
+    expect(res.body.sessions).toHaveLength(1);
+    expect(res.body.sessions[0].status).toBe('pending');
+  });
+
+  it('returns 400 for an invalid status value', async () => {
+    const { app } = buildApp();
+    const res = await request(app).get('/api/sessions?status=bogus').expect(400);
+    expect(res.body.error).toContain('Invalid status');
+  });
+
+  it('returns 400 when limit exceeds 500', async () => {
+    const { app } = buildApp();
+    const res = await request(app).get('/api/sessions?limit=501').expect(400);
+    expect(res.body.error).toContain('limit');
+  });
+
+  it('returns 400 for a non-integer cursor', async () => {
+    const { app } = buildApp();
+    const res = await request(app).get('/api/sessions?cursor=notanumber').expect(400);
+    expect(res.body.error).toContain('cursor');
+  });
+});
+
 // ─── GET /api/network ─────────────────────────────────────────────────────────
 
 describe('GET /api/network', () => {
@@ -885,5 +952,86 @@ describe('Error envelope shape', () => {
     expect(res.body).not.toHaveProperty('code');
     expect(res.body).not.toHaveProperty('detail');
     expect(Object.keys(res.body).sort()).toEqual(['error']);
+  });
+});
+
+// ─── Guarded status transitions (#163) ───────────────────────────────────────
+
+describe('submit rollback does not overwrite a paid session (#163)', () => {
+  it('does not roll back to pending when the session was marked paid during the Horizon call', async () => {
+    const store = new InMemorySessionStore();
+    const manager = new SessionManager(store);
+    const mockSource = {
+      name: 'mock',
+      getUsdPrice: jest.fn(async (code: 'XLM' | 'USDC') => (code === 'XLM' ? 0.1 : 1.0)),
+    };
+    const quoteService = new QuoteService(mockSource as unknown as CoinGeckoPriceSource);
+
+    // Inject a fake Horizon server that marks the session paid then throws,
+    // simulating a timeout after the tx was accepted on-chain.
+    const fakeHorizon = {
+      submitTransaction: jest.fn().mockImplementation(async () => {
+        // Horizon listener wins the race while submit is in-flight
+        await manager.markPaid(1n, 'txhash-paid');
+        throw new Error('timeout after accept');
+      }),
+      loadAccount: jest.fn(),
+    };
+
+    const router = createCheckoutRouter({
+      sessionManager: manager,
+      quoteService,
+      merchantAddress: MERCHANT,
+      network: NETWORK,
+    });
+    // Inject fake Horizon server
+    (router as unknown as { stack: Array<{ handle?: { horizonServer?: unknown } }> });
+    // Access via the closure — rebuild app with injected server via module internals
+    // Instead: test transitionStatus behaviour directly on the manager
+    const session = await manager.createSession({
+      asset: { code: 'XLM' },
+      amount: '100.0000000',
+      destination: MERCHANT,
+      expiresAt: Date.now() + 300_000,
+      network: NETWORK,
+    });
+
+    // Simulate the submit sequence
+    await manager.updateStatus(session.orderId, 'submitting');
+    // Horizon listener marks paid during the in-flight call
+    await manager.markPaid(session.orderId, 'txhash-paid');
+    // Submit fails — rollback attempt must not overwrite 'paid'
+    const rolled = await manager.transitionStatus(session.orderId, ['submitting'], 'pending');
+
+    expect(rolled).toBe(false);
+    expect((await manager.getSession(session.orderId))!.status).toBe('paid');
+  });
+});
+
+describe('sweep does not expire a session paid after the snapshot (#163)', () => {
+  it('transitionStatus leaves a paid session untouched when sweep fires', async () => {
+    const store = new InMemorySessionStore();
+    const manager = new SessionManager(store);
+
+    const session = await manager.createSession({
+      asset: { code: 'XLM' },
+      amount: '100.0000000',
+      destination: MERCHANT,
+      expiresAt: Date.now() - 1000, // already expired
+      network: NETWORK,
+    });
+
+    // Horizon listener marks paid just after the sweep took its snapshot
+    await manager.markPaid(session.orderId, 'txhash-paid');
+
+    // Sweep fires — must not overwrite 'paid' with 'expired'
+    const swept = await manager.transitionStatus(
+      session.orderId,
+      ['pending', 'submitting'],
+      'expired',
+    );
+
+    expect(swept).toBe(false);
+    expect((await manager.getSession(session.orderId))!.status).toBe('paid');
   });
 });

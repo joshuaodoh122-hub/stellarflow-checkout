@@ -38,7 +38,38 @@ export interface SessionStore {
   create(session: CheckoutSession): Promise<void>;
   get(orderId: bigint): Promise<CheckoutSession | null>;
   updateStatus(orderId: bigint, status: PaymentStatus): Promise<void>;
+  /**
+   * Conditionally update status only when the current value is in
+   * `expectedFrom`. Returns true if the update was applied, false if the
+   * current status was not in `expectedFrom` (no change made).
+   *
+   * Implementations must check and write atomically:
+   *   - InMemorySessionStore: single-threaded JS event loop makes this trivial.
+   *   - SqliteSessionStore: uses `UPDATE … WHERE status IN (…)` and checks
+   *     `changes` so the guard survives concurrent process restarts.
+   */
+  transitionStatus(
+    orderId: bigint,
+    expectedFrom: PaymentStatus[],
+    to: PaymentStatus,
+  ): Promise<boolean>;
   list(): Promise<CheckoutSession[]>;
+  /**
+   * Return sessions whose status is in `statuses`, ordered by orderId
+   * ascending, with optional filters.
+   *
+   * @param statuses      Only sessions with these statuses are returned.
+   * @param opts.expiredBefore  When set, only sessions whose expiresAt is
+   *                      before this Unix-ms timestamp are included. Combined
+   *                      with `statuses` using AND.
+   * @param opts.limit    Maximum number of sessions to return (default 100).
+   * @param opts.cursor   Exclusive lower bound on orderId (for pagination).
+   *                      Pass the last returned orderId to get the next page.
+   */
+  listByStatus(
+    statuses: PaymentStatus[],
+    opts?: { expiredBefore?: number; limit?: number; cursor?: bigint },
+  ): Promise<CheckoutSession[]>;
 }
 
 export class InMemorySessionStore implements SessionStore {
@@ -64,8 +95,36 @@ export class InMemorySessionStore implements SessionStore {
     }
   }
 
+  async transitionStatus(
+    orderId: bigint,
+    expectedFrom: PaymentStatus[],
+    to: PaymentStatus,
+  ): Promise<boolean> {
+    const session = this.sessions.get(orderId);
+    if (!session) return false;
+    if (!expectedFrom.includes(session.status)) return false;
+    this.sessions.set(orderId, { ...session, status: to });
+    return true;
+  }
+
   async list(): Promise<CheckoutSession[]> {
     return Array.from(this.sessions.values());
+  }
+
+  async listByStatus(
+    statuses: PaymentStatus[],
+    opts: { expiredBefore?: number; limit?: number; cursor?: bigint } = {},
+  ): Promise<CheckoutSession[]> {
+    const { expiredBefore, limit = 100, cursor } = opts;
+    const set = new Set(statuses);
+    let results = Array.from(this.sessions.values()).filter((s) => {
+      if (!set.has(s.status)) return false;
+      if (expiredBefore !== undefined && s.expiresAt >= expiredBefore) return false;
+      if (cursor !== undefined && s.orderId <= cursor) return false;
+      return true;
+    });
+    results.sort((a, b) => (a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0));
+    return results.slice(0, limit);
   }
 
   clear(): void {
@@ -143,12 +202,69 @@ export class SessionManager {
   }
 
   /**
+   * Return sessions filtered by status, with optional expiredBefore, cursor
+   * and limit. Delegates to the store's listByStatus for efficient indexed
+   * lookups.
+   */
+  async listSessionsByStatus(
+    statuses: PaymentStatus[],
+    opts?: { expiredBefore?: number; limit?: number; cursor?: bigint },
+  ): Promise<CheckoutSession[]> {
+    return this.store.listByStatus(statuses, opts);
+  }
+
+  /**
    * Update a session's status directly. Used by the submit endpoint to
    * transition to 'submitting' before calling Horizon, and to roll back to
    * 'pending' if Horizon rejects the transaction.
    */
   async updateStatus(orderId: bigint, status: PaymentStatus): Promise<void> {
     await this.store.updateStatus(orderId, status);
+  }
+
+  /**
+   * Conditionally update a session's status only when its current value is in
+   * `expectedFrom`. Returns true if the transition was applied, false if the
+   * current status was not in `expectedFrom` (no change made).
+   *
+   * Use this instead of updateStatus at any call site where a concurrent
+   * status change (e.g. the Horizon listener marking a session paid while a
+   * submit rollback or expiry sweep is in flight) would produce incorrect
+   * behaviour. The check and write are atomic within each store implementation.
+   */
+  async transitionStatus(
+    orderId: bigint,
+    expectedFrom: PaymentStatus[],
+    to: PaymentStatus,
+  ): Promise<boolean> {
+    return this.store.transitionStatus(orderId, expectedFrom, to);
+  }
+
+  /**
+   * Mark a session as expired and fire the quote.expired webhook exactly once.
+   *
+   * Uses transitionStatus(['pending','submitting'], 'expired') so the webhook
+   * fires only when the transition actually happens. If the session is already
+   * in a terminal state (e.g. 'paid') the transition returns false and the
+   * webhook is never sent. This guard makes the method safe to call concurrently
+   * from both the GET endpoint and the background sweep: whichever wins the
+   * atomic transition fires the webhook; the other call returns silently.
+   *
+   * @returns true when the transition was applied and the event was fired,
+   *          false when the session was already in a terminal state.
+   */
+  async markExpired(orderId: bigint): Promise<boolean> {
+    const transitioned = await this.store.transitionStatus(
+      orderId,
+      ['pending', 'submitting'],
+      'expired',
+    );
+    if (!transitioned) return false;
+    const session = await this.store.get(orderId);
+    if (session) {
+      await this.fireWebhook({ type: 'quote.expired', session });
+    }
+    return true;
   }
 
   /**

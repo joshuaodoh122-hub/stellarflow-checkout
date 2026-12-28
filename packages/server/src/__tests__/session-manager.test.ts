@@ -445,3 +445,195 @@ describe('SessionManager.updateStatus', () => {
     expect(updated!.status).toBe('expired');
   });
 });
+
+// ─── InMemorySessionStore.transitionStatus ────────────────────────────────────
+
+describe('InMemorySessionStore.transitionStatus', () => {
+  it('applies the transition and returns true when current status is in expectedFrom', async () => {
+    const store = new InMemorySessionStore();
+    await store.create({
+      orderId: 1n, label: 'T', asset: { code: 'XLM' }, amount: '1',
+      destination: MERCHANT, expiresAt: NOW + 300_000, status: 'pending', network: 'testnet',
+    });
+    const result = await store.transitionStatus(1n, ['pending'], 'submitting');
+    expect(result).toBe(true);
+    expect((await store.get(1n))!.status).toBe('submitting');
+  });
+
+  it('returns false and makes no change when current status is not in expectedFrom', async () => {
+    const store = new InMemorySessionStore();
+    await store.create({
+      orderId: 1n, label: 'T', asset: { code: 'XLM' }, amount: '1',
+      destination: MERCHANT, expiresAt: NOW + 300_000, status: 'paid', network: 'testnet',
+    });
+    const result = await store.transitionStatus(1n, ['pending', 'submitting'], 'expired');
+    expect(result).toBe(false);
+    expect((await store.get(1n))!.status).toBe('paid');
+  });
+
+  it('accepts multiple expectedFrom values', async () => {
+    const store = new InMemorySessionStore();
+    await store.create({
+      orderId: 1n, label: 'T', asset: { code: 'XLM' }, amount: '1',
+      destination: MERCHANT, expiresAt: NOW + 300_000, status: 'submitting', network: 'testnet',
+    });
+    const result = await store.transitionStatus(1n, ['pending', 'submitting'], 'expired');
+    expect(result).toBe(true);
+    expect((await store.get(1n))!.status).toBe('expired');
+  });
+
+  it('returns false for an unknown orderId', async () => {
+    const store = new InMemorySessionStore();
+    expect(await store.transitionStatus(999n, ['pending'], 'expired')).toBe(false);
+  });
+});
+
+// ─── SessionManager.transitionStatus ─────────────────────────────────────────
+
+describe('SessionManager.transitionStatus', () => {
+  it('delegates to the store and returns true on success', async () => {
+    const { manager } = makeManager();
+    const s = await createSession(manager);
+    const result = await manager.transitionStatus(s.orderId, ['pending'], 'submitting');
+    expect(result).toBe(true);
+    expect((await manager.getSession(s.orderId))!.status).toBe('submitting');
+  });
+
+  it('returns false and does not change status when guard fails', async () => {
+    const { manager } = makeManager();
+    const s = await createSession(manager);
+    await manager.markPaid(s.orderId, 'txh');
+    // Try to roll back a paid session to pending — must be rejected
+    const result = await manager.transitionStatus(s.orderId, ['submitting'], 'pending');
+    expect(result).toBe(false);
+    expect((await manager.getSession(s.orderId))!.status).toBe('paid');
+  });
+
+  it('submit rollback does not overwrite a paid session', async () => {
+    // Simulates: submit times out after the tx lands. The Horizon listener
+    // has already called markPaid; the rollback must not reopen the session.
+    const { manager } = makeManager();
+    const s = await createSession(manager);
+    await manager.updateStatus(s.orderId, 'submitting');
+    // Horizon listener wins the race
+    await manager.markPaid(s.orderId, 'txh');
+    // Rollback from the submit error — must not change 'paid' back to 'pending'
+    const rolled = await manager.transitionStatus(s.orderId, ['submitting'], 'pending');
+    expect(rolled).toBe(false);
+    expect((await manager.getSession(s.orderId))!.status).toBe('paid');
+  });
+
+  it('sweep does not overwrite a session paid after the snapshot', async () => {
+    // Simulates: sweep snapshots 'pending', then the Horizon listener marks
+    // it 'paid' before the sweep's updateStatus fires. transitionStatus must
+    // leave the status as 'paid'.
+    const { manager } = makeManager();
+    const s = await createSession(manager);
+    // Horizon listener marks it paid between snapshot and sweep write
+    await manager.markPaid(s.orderId, 'txh');
+    // Sweep tries to expire it — must fail
+    const swept = await manager.transitionStatus(s.orderId, ['pending', 'submitting'], 'expired');
+    expect(swept).toBe(false);
+    expect((await manager.getSession(s.orderId))!.status).toBe('paid');
+  });
+});
+
+// ─── SessionManager.markExpired ───────────────────────────────────────────────
+
+describe('SessionManager.markExpired', () => {
+  it('transitions a pending session to expired and fires quote.expired', async () => {
+    const { manager, webhooks } = makeManager();
+    const s = await createSession(manager);
+    const result = await manager.markExpired(s.orderId);
+    expect(result).toBe(true);
+    expect((await manager.getSession(s.orderId))!.status).toBe('expired');
+    expect(webhooks).toHaveLength(1);
+    expect(webhooks[0].type).toBe('quote.expired');
+    expect((webhooks[0] as { type: 'quote.expired'; session: typeof s }).session.orderId).toBe(s.orderId);
+  });
+
+  it('transitions a submitting session to expired and fires quote.expired', async () => {
+    const { manager, webhooks } = makeManager();
+    const s = await createSession(manager);
+    await manager.updateStatus(s.orderId, 'submitting');
+    const result = await manager.markExpired(s.orderId);
+    expect(result).toBe(true);
+    expect((await manager.getSession(s.orderId))!.status).toBe('expired');
+    expect(webhooks).toHaveLength(1);
+    expect(webhooks[0].type).toBe('quote.expired');
+  });
+
+  it('returns false and fires no webhook for a paid session', async () => {
+    const { manager, webhooks } = makeManager();
+    const s = await createSession(manager);
+    await manager.markPaid(s.orderId, 'txhash');
+    webhooks.length = 0; // clear the payment.confirmed event
+    const result = await manager.markExpired(s.orderId);
+    expect(result).toBe(false);
+    expect((await manager.getSession(s.orderId))!.status).toBe('paid');
+    expect(webhooks).toHaveLength(0);
+  });
+
+  it('fires quote.expired exactly once when sweep and GET race on the same session', async () => {
+    // Both the GET path and the sweep call markExpired concurrently.
+    // Only one of them wins the transitionStatus atomic guard.
+    const { manager, webhooks } = makeManager();
+    const s = await createSession(manager);
+
+    // Simulate two concurrent calls
+    const [r1, r2] = await Promise.all([
+      manager.markExpired(s.orderId),
+      manager.markExpired(s.orderId),
+    ]);
+
+    // Exactly one must succeed
+    const successes = [r1, r2].filter(Boolean);
+    expect(successes).toHaveLength(1);
+
+    // Status is expired
+    expect((await manager.getSession(s.orderId))!.status).toBe('expired');
+
+    // quote.expired fires exactly once
+    const expiredEvents = webhooks.filter((e) => e.type === 'quote.expired');
+    expect(expiredEvents).toHaveLength(1);
+  });
+
+  it('round-trip: createHttpWebhookHandler delivers quote.expired with a valid signature', async () => {
+    // Verifies that a real HttpWebhookHandler wired to markExpired gets a
+    // correctly signed payload (acceptance criterion from issue #164).
+    const { createHttpWebhookHandler, computeSignature } = await import('../http-webhook-handler');
+
+    const SECRET = 'test-secret-round-trip';
+    const receivedBodies: { body: string; sig: string }[] = [];
+
+    const fakeFetch = jest.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      receivedBodies.push({
+        body: init.body as string,
+        sig: (init.headers as Record<string, string>)['X-StellarFlow-Signature'],
+      });
+      return { ok: true, status: 200, statusText: 'OK' } as unknown as Response;
+    });
+
+    const manager2 = new SessionManager(new InMemorySessionStore());
+    manager2.onWebhook(
+      createHttpWebhookHandler({ url: 'https://example.com/wh', secret: SECRET, fetchImpl: fakeFetch }),
+    );
+
+    const s = await manager2.createSession({
+      asset: { code: 'XLM' },
+      amount: '10.0',
+      destination: MERCHANT,
+      expiresAt: Date.now() - 1,
+      network: 'testnet',
+    });
+
+    await manager2.markExpired(s.orderId);
+
+    expect(receivedBodies).toHaveLength(1);
+    const { body, sig } = receivedBodies[0];
+    const expectedSig = `sha256=${computeSignature(SECRET, body)}`;
+    expect(sig).toBe(expectedSig);
+    const parsed = JSON.parse(body) as { type: string };
+    expect(parsed.type).toBe('quote.expired');
+  });
+});

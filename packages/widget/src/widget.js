@@ -385,13 +385,38 @@ function addrShort(addr) {
   return `${addr.slice(0, 6)}…${addr.slice(-6)}`;
 }
 
+class ApiFetchError extends Error {
+  constructor(message, status, retryAfterMs) {
+    super(message);
+    this.name = 'ApiFetchError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs ?? null;
+  }
+}
+
 async function apiFetch(url, method, body) {
   const opts = {
     method: method || 'GET',
     headers: { 'Content-Type': 'application/json' },
   };
   if (body) opts.body = JSON.stringify(body);
-  const res = await fetch(url, opts);
+
+  let res;
+  try {
+    res = await fetch(url, opts);
+  } catch (networkErr) {
+    throw new ApiFetchError(`Network error: ${networkErr.message}`, 0, null);
+  }
+
+  let retryAfterMs = null;
+  const retryAfterHeader = res.headers?.get('Retry-After');
+  if (retryAfterHeader) {
+    const seconds = parseFloat(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      retryAfterMs = Math.ceil(seconds * 1000);
+    }
+  }
+
   // Error bodies are not guaranteed to be JSON: a proxy can return an HTML
   // 502 page, and 204-style responses can carry an empty body. Parse
   // defensively so callers never surface JSON parser internals.
@@ -400,9 +425,11 @@ async function apiFetch(url, method, body) {
     json = await res.json();
   } catch {
     const statusText = res.statusText ? ` ${res.statusText}` : '';
-    throw new Error(`HTTP ${res.status}${statusText}`);
+    throw new ApiFetchError(`HTTP ${res.status}${statusText}`, res.status, retryAfterMs);
   }
-  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    throw new ApiFetchError(json.error || `HTTP ${res.status}`, res.status, retryAfterMs);
+  }
   return json;
 }
 
@@ -740,32 +767,109 @@ class StellarFlowWidget {
   startPolling() {
     const { orderId } = this.sessionData;
     const apiUrl = this.config.apiUrl;
-    // Budget for transient failures: a single blip (or a handful) must not
-    // tear down the modal, but an unreachable API must not leave the customer
-    // staring at "Waiting for payment…" forever. Any successful response
-    // resets the budget; the fifth consecutive failure is terminal.
-    const MAX_CONSECUTIVE_FAILURES = 5;
-    let consecutiveFailures = 0;
-    this.pollInterval = setInterval(async () => {
+    // Time-based failure window: declare terminal failure only after this many
+    // milliseconds of unbroken failures (default 60 s). Any success resets it.
+    const FAILURE_WINDOW_MS = 60_000;
+    // Backoff schedule: starts at 3 s, doubles each failure, capped at 60 s.
+    const BASE_DELAY_MS = 3_000;
+    const MAX_DELAY_MS = 60_000;
+    // Jitter factor: ±20% of the computed delay.
+    const JITTER = 0.2;
+
+    let failureSince = null;      // timestamp of first consecutive failure, or null
+    let nextDelay = BASE_DELAY_MS;
+    let scheduledTimer = null;
+
+    const scheduleNextTick = (delayMs) => {
+      scheduledTimer = setTimeout(() => tick(), delayMs);
+    };
+
+    const jitter = (ms) => {
+      const range = ms * JITTER;
+      return ms + (Math.random() * 2 - 1) * range;
+    };
+
+    const tick = async () => {
+      scheduledTimer = null;
+      // Skip while the tab is hidden; the visibilitychange listener will re-trigger.
+      if (document.hidden) return;
+
       try {
         const data = await apiFetch(`${apiUrl}/api/checkout/${orderId}`);
-        consecutiveFailures = 0;
+        // Success: reset failure tracking and backoff.
+        failureSince = null;
+        nextDelay = BASE_DELAY_MS;
         this.applyStatus(data.status, orderId);
-      } catch {
-        consecutiveFailures += 1;
-        if (consecutiveFailures < MAX_CONSECUTIVE_FAILURES) return;
-        this.stopPolling();
-        const strings = this._resolveStrings();
-        const message = strings.connectionLost;
-        const statusEl = document.getElementById(`sf-status-${orderId}`);
-        // Reuse the existing review_required styling so the terminal
-        // connection state reads like the other attention-requiring states.
-        this.setStatus(statusEl, 'review_required', message);
-        this.container.dispatchEvent(new CustomEvent('stellarflow:error', {
-          bubbles: true, detail: { message },
-        }));
+        // applyStatus() calls stopPolling() on terminal statuses (paid, review_required,
+        // expired). Only schedule the next tick if we are still polling.
+        if (this.pollInterval !== null) {
+          scheduleNextTick(jitter(BASE_DELAY_MS));
+        }
+      } catch (err) {
+        const is429 = err instanceof ApiFetchError && err.status === 429;
+
+        if (is429) {
+          // 429 does not count toward terminal failure; honour Retry-After.
+          const delay = err.retryAfterMs != null
+            ? Math.max(err.retryAfterMs, nextDelay)
+            : nextDelay;
+          scheduleNextTick(jitter(Math.min(delay, MAX_DELAY_MS)));
+          return;
+        }
+
+        // Transient failure: start the failure clock if not already running.
+        if (failureSince === null) failureSince = Date.now();
+
+        const elapsed = Date.now() - failureSince;
+        if (elapsed >= FAILURE_WINDOW_MS) {
+          // Terminal: failure window exhausted.
+          this.stopPolling();
+          const strings = this._resolveStrings();
+          const message = strings.connectionLost;
+          const statusEl = document.getElementById(`sf-status-${orderId}`);
+          // Reuse the existing review_required styling so the terminal
+          // connection state reads like the other attention-requiring states.
+          this.setStatus(statusEl, 'review_required', message);
+          this.container.dispatchEvent(new CustomEvent('stellarflow:error', {
+            bubbles: true, detail: { message },
+          }));
+          return;
+        }
+
+        // Back off: double the delay, cap at MAX_DELAY_MS.
+        nextDelay = Math.min(nextDelay * 2, MAX_DELAY_MS);
+        scheduleNextTick(jitter(nextDelay));
       }
-    }, 3000);
+    };
+
+    // Store a sentinel so callers can test whether polling is active (non-null = active).
+    // The actual timer is managed inside the closure via scheduledTimer.
+    this.pollInterval = { _polling: true };
+
+    // Listen for tab becoming visible — immediately fire a tick if one isn't scheduled.
+    this._visibilityHandler = () => {
+      if (!document.hidden && this.pollInterval !== null && scheduledTimer === null) {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', this._visibilityHandler);
+
+    // Kick off the first tick.
+    scheduleNextTick(jitter(BASE_DELAY_MS));
+
+    // Override stopPolling to also clear the scheduled timer and visibility listener.
+    const origStopPolling = this.stopPolling.bind(this);
+    this.stopPolling = () => {
+      if (scheduledTimer !== null) {
+        clearTimeout(scheduledTimer);
+        scheduledTimer = null;
+      }
+      if (this._visibilityHandler) {
+        document.removeEventListener('visibilitychange', this._visibilityHandler);
+        this._visibilityHandler = null;
+      }
+      this.pollInterval = null;
+    };
   }
 
   applyStatus(status, orderId) {
@@ -831,7 +935,9 @@ class StellarFlowWidget {
   }
 
   stopPolling() {
-    if (this.pollInterval) { clearInterval(this.pollInterval); this.pollInterval = null; }
+    // No-op if startPolling hasn't been called yet; the override in startPolling
+    // replaces this method with a version that knows about the closure.
+    if (this.pollInterval) { this.pollInterval = null; }
   }
 
   stopExpiryCountdown() {
@@ -920,6 +1026,30 @@ class StellarFlowWidget {
     }
     if (this.modal) { this.modal.remove(); this.modal = null; }
   }
+
+  /**
+   * Destroy this widget instance.
+   *
+   * Closes the modal (which also stops polling and the expiry countdown),
+   * removes the trigger button's click listener by clearing the container's
+   * innerHTML, removes the sf-theme-dark class from the container, and
+   * deletes the instance from the registry so the container is considered
+   * un-initialised.
+   *
+   * Safe to call multiple times — subsequent calls are no-ops.
+   */
+  destroy() {
+    this.closeModal();
+    // Remove the trigger button (and its click listener) by clearing the
+    // container.  This also neutralises any disabled-placeholder markup
+    // that may have been rendered by renderDisabledPlaceholder().
+    this.container.innerHTML = '';
+    this.container.classList.remove('sf-theme-dark');
+    this.button = null;
+    // Deregister from the module-level registry so this container is treated
+    // as never-initialised from now on.
+    instanceRegistry.delete(this.container);
+  }
 }
 
 // ─── Stellar logo icon ────────────────────────────────────────────────────────
@@ -979,13 +1109,22 @@ const STELLAR_ICON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="curr
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
+ * Per-container instance registry. Keyed by the container Element so instances
+ * are automatically garbage-collected when the element is removed from the DOM.
+ * @type {WeakMap<Element, StellarFlowWidget>}
+ */
+const instanceRegistry = new WeakMap();
+
+/**
  * Initialize all widgets on the page.
  * @param {string} [selector] CSS selector. Defaults to '[data-stellarflow]'.
+ * @returns {StellarFlowWidget[]} The widget instances that were created.
  */
 function init(selector) {
   injectStyles();
   const usedSelector = selector || '[data-stellarflow]';
   const containers = document.querySelectorAll(usedSelector);
+  const created = [];
   containers.forEach((el, index) => {
     const config = {
       apiUrl: (el.dataset.apiUrl || '').replace(/\/$/, ''),
@@ -1018,9 +1157,38 @@ function init(selector) {
       renderDisabledPlaceholder(el, 'data-asset', el.dataset.asset ?? '');
       return;
     }
+    // Destroy any previous instance on this element so a repeated init() on the
+    // same container results in exactly one live button and one live instance.
+    if (instanceRegistry.has(el)) {
+      instanceRegistry.get(el).destroy();
+    }
     const widget = new StellarFlowWidget(el, config);
+    instanceRegistry.set(el, widget);
     widget.render();
+    created.push(widget);
   });
+  return created;
 }
 
-export { init, StellarFlowWidget };
+/**
+ * Destroy the widget instance attached to `selectorOrElement`.
+ *
+ * - If `selectorOrElement` is a CSS selector, every matching element is destroyed.
+ * - If it is an Element, that element's instance is destroyed.
+ * - Elements that were never initialised are silently skipped (no-op).
+ *
+ * @param {string|Element} selectorOrElement
+ */
+function destroy(selectorOrElement) {
+  if (typeof selectorOrElement === 'string') {
+    document.querySelectorAll(selectorOrElement).forEach((el) => {
+      const instance = instanceRegistry.get(el);
+      if (instance) instance.destroy();
+    });
+  } else if (selectorOrElement instanceof Element) {
+    const instance = instanceRegistry.get(selectorOrElement);
+    if (instance) instance.destroy();
+  }
+}
+
+export { init, destroy, StellarFlowWidget, ApiFetchError };
